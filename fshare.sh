@@ -132,6 +132,7 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             if os.path.exists(tmp):
                 os.remove(tmp)
+            print(f"upload interrupted: {n} ({e}). Send it again.", flush=True)
             return self.reply(500, f"upload failed: {e}\n")
         print(f"received: {final}", flush=True)
         self.reply(201, f"saved as {final}\n")
@@ -139,7 +140,15 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-ThreadingHTTPServer((bind, port), H).serve_forever()
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if isinstance(e, ConnectionError):
+            print("connection closed by the other side", flush=True)
+        else:
+            super().handle_error(request, client_address)
+
+Server((bind, port), H).serve_forever()
 PY
 SERVER=$!
 sleep 1
