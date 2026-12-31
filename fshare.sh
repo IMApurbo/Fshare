@@ -53,11 +53,11 @@ class H(BaseHTTPRequestHandler):
 
     def reply(self, code, text):
         data = text.encode()
-        self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
+        if code >= 400:  # request body may be unread, so drop the connection
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
