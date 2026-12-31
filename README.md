@@ -9,15 +9,16 @@
 ## ✨ Features
 
 - ⬆️⬇️ Upload and download through one URL
-- 🌍 Public link via [serveo.net](https://serveo.net), no port forwarding
+- 🌍 Public link via [Cloudflare quick tunnels](https://github.com/cloudflare/cloudflared), no port forwarding
 - 🏠 LAN-only mode
+- 🎬 Animated upload and download progress
 - ⏯️ Resumable downloads
 - 🔑 Random secret token in every URL
 - 🛡️ Uploads never overwrite existing files
 
 ## 📋 Requirements
 
-Only on the device running the script: `bash`, `python3`, and `ssh` (not needed for LAN mode).
+Only on the device running the script: `bash`, `python3`, and `cloudflared` (not needed for LAN mode).
 
 ## 🚀 Installation
 
@@ -40,23 +41,25 @@ chmod +x fshare.sh
 | `./fshare.sh -l` | LAN only |
 | `./fshare.sh ~/files 9000` | Use a custom port |
 
-On the other device, replace `URL` with the printed one:
+On the other device (needs `bash` and `curl`), replace `URL` with the printed one:
 
 ```bash
-curl URL/                                  # list files
-curl -f -C - -O URL/file.zip               # download (resumable)
-curl -T file.zip URL/                      # upload
-tar czf - myfolder | curl -T - URL/myfolder.tar.gz   # send a folder
+source <(curl -fsS URL/@fs)
+fls                 # list files
+fsend file.zip      # upload a file or folder
+fget file.zip       # download (resumable)
 ```
 
-## ⏱️ Serveo time limit
+Plain curl also works: `curl -# -O URL/file.zip` and `curl -# -T file.zip URL/`.
 
-Anonymous tunnels expire after 10 minutes. To keep them open, create a free account at serveo.net and add your SSH public key (`ssh-keygen -t ed25519` creates one).
+## ⚠️ Limits
+
+Cloudflare rejects uploads over about 100 MB per request; split larger files with `split -b 90M`. Each run gets a new URL. Quick tunnels are meant for temporary use.
 
 ## 🔒 Security
 
 - Anyone with the full URL can read and upload files in the shared folder. Share it privately.
-- Traffic passes through serveo.net, so encrypt sensitive files first.
+- Traffic passes through Cloudflare, so encrypt sensitive files first.
 - Never share your home folder. Press `Ctrl+C` when done.
 
 ## 👨‍💻 Developer
