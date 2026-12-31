@@ -27,8 +27,10 @@ DIR="${1:-./shared}"
 PORT="${2:-8000}"
 
 command -v python3 >/dev/null || { echo "Please install python3"; exit 1; }
-if (( !LOCAL )) && ! command -v ssh >/dev/null; then
-  echo "Please install the OpenSSH client (or use -l for LAN only)"; exit 1
+if (( !LOCAL )) && ! command -v cloudflared >/dev/null; then
+  echo "cloudflared not found. Install it (or use -l for LAN only):"
+  echo "  https://github.com/cloudflare/cloudflared/releases"
+  exit 1
 fi
 
 mkdir -p "$DIR"
@@ -42,11 +44,84 @@ trap 'exit 0' INT TERM
 BIND=127.0.0.1; (( LOCAL )) && BIND=0.0.0.0
 
 python3 - "$DIR" "$PORT" "$TOKEN" "$BIND" <<'PY' &
-import os, sys, shutil
+import os, sys, shutil, re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import unquote, quote
 
 root, port, token, bind = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+
+CLIENT = r'''#!/usr/bin/env bash
+FS_URL="__URL__"
+
+_fs_enc() {
+  local LC_ALL=C s="$1" i c
+  for (( i=0; i<${#s}; i++ )); do
+    c=${s:i:1}
+    case $c in
+      [a-zA-Z0-9._~-]) printf '%s' "$c" ;;
+      *) printf '%%%02X' "$(( $(printf '%d' "'$c") & 255 ))" ;;
+    esac
+  done
+}
+
+_fs_run() {  # $1 = label, rest = curl arguments. Spins while curl works.
+  (
+    log=$(mktemp); out=$(mktemp); label="$1"; shift
+    curl -f -# "$@" >"$out" 2>"$log" &
+    pid=$!
+    trap 'kill $pid 2>/dev/null; rm -f "$log" "$out"; printf "\n"; exit 130' INT TERM
+    frames='-\|/'; i=0; pct="0.0%"
+    while kill -0 $pid 2>/dev/null; do
+      new=$(tail -c 200 "$log" | tr '\r' '\n' | grep -oE '[0-9]+\.[0-9]%' | tail -n1)
+      pct=${new:-$pct}
+      printf '\r\e[K\e[1;36m%s\e[0m %s %s' "${frames:i++%4:1}" "$label" "$pct"
+      sleep 0.1
+    done
+    wait $pid; rc=$?
+    printf '\r\e[K'
+    if (( rc == 0 )); then
+      msg=$(cat "$out"); printf '\e[1;32m[OK]\e[0m %s done. %s\n' "$label" "$msg"
+    else
+      printf '\e[1;31m[FAILED]\e[0m %s\n' "$label"
+      tr '\r' '\n' <"$log" | grep '^curl:'
+    fi
+    rm -f "$log" "$out"
+    exit $rc
+  )
+}
+
+fls() { curl -fsS "$FS_URL/"; }
+
+fsend() {
+  local p="$1" tmp="" out rc=0 name
+  [[ -e "$p" ]] || { echo "Not found: $p"; return 1; }
+  name=$(basename "$p")
+  if [[ -d "$p" ]]; then
+    tmp=$(mktemp) && tar czf "$tmp" -C "$(dirname "$p")" "$name" || return 1
+    p="$tmp"; name="$name.tar.gz"
+  fi
+  if (( $(wc -c < "$p") > 100000000 )); then
+    echo "Over 100 MB: Cloudflare will reject it. Split it first (split -b 90M)."
+    rc=1
+  else
+    _fs_run "Uploading $name" -T "$p" "$FS_URL/$(_fs_enc "$name")" || rc=1
+  fi
+  [[ -n "$tmp" ]] && rm -f "$tmp"
+  return $rc
+}
+
+fget() {
+  local n="$1"
+  [[ -n "$n" ]] || { echo "Usage: fget FILENAME"; return 1; }
+  [[ -e "$n" ]] && { echo "$n already exists here"; return 1; }
+  if _fs_run "Downloading $n" -C - -o "$n.part" "$FS_URL/$(_fs_enc "$n")" && mv "$n.part" "$n"; then
+    return 0
+  fi
+  echo "Run it again to resume."; return 1
+}
+
+printf '\e[1;36mFshare\e[0m by IMApurbo ready:  fls | fsend FILE | fget NAME\n'
+'''
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -74,6 +149,12 @@ class H(BaseHTTPRequestHandler):
         n = self.name()
         if n is None:
             return self.reply(404, "not found\n")
+        if n == "@fs":
+            host = self.headers.get("Host", "")
+            if not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
+                return self.reply(400, "bad host\n")
+            scheme = "https" if host.endswith(".trycloudflare.com") else "http"
+            return self.reply(200, CLIENT.replace("__URL__", f"{scheme}://{host}/{token}"))
         if n == "":
             files = sorted(f for f in os.listdir(root)
                            if os.path.isfile(os.path.join(root, f)) and not f.startswith("."))
@@ -158,17 +239,16 @@ if (( LOCAL )); then
   IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
   BASE="http://${IP:-localhost}:$PORT"
 else
-  ssh -n -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
-      -o ExitOnForwardFailure=yes -R "80:127.0.0.1:$PORT" serveo.net >"$LOG" 2>&1 &
+  cloudflared tunnel --url "http://127.0.0.1:$PORT" >"$LOG" 2>&1 &
   TUNNEL=$!
   BASE=""
   for _ in $(seq 30); do
-    BASE=$(grep -a 'Forwarding HTTP traffic from' "$LOG" | grep -aoE 'https://[A-Za-z0-9.-]+' | head -n1 || true)
+    BASE=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | grep -v '//api\.' | head -n1 || true)
     [[ -n "$BASE" ]] && break
     kill -0 $TUNNEL 2>/dev/null || break
     sleep 1
   done
-  [[ -n "$BASE" ]] || { echo "Tunnel failed. Serveo said:"; cat "$LOG"; exit 1; }
+  [[ -n "$BASE" ]] || { echo "Tunnel failed:"; cat "$LOG"; exit 1; }
 fi
 
 URL="$BASE/$TOKEN"
@@ -177,11 +257,15 @@ ${D}----------------------------------------------------${N}
 ${Y}Folder${N} : $DIR
 ${Y}URL${N}    : ${G}$URL/${N}
 ${D}----------------------------------------------------${N}
-${C}On the other device:${N}
-  List files : curl $URL/
-  Download   : curl -f -C - -O $URL/FILENAME
-  Upload     : curl -T FILENAME $URL/
-  Send folder: tar czf - FOLDER | curl -T - $URL/folder.tar.gz
+${C}On the other device (with animation):${N}
+  source <(curl -fsS $URL/@fs)
+  fls              # list files
+  fsend FILE       # upload a file or folder
+  fget NAME        # download
+
+${C}Or plain curl:${N}
+  curl -# -O $URL/FILENAME
+  curl -# -T FILENAME $URL/
 
 ${D}Press Ctrl+C to stop.${N}
 MSG
